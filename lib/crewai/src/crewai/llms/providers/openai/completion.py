@@ -51,6 +51,13 @@ if TYPE_CHECKING:
     from crewai.tools.base_tool import BaseTool
 
 
+# Model families that reject `reasoning_effort` alongside function tools on
+# /v1/chat/completions. Matched as substrings against the lowercased model name,
+# so provider prefixes ("openai/gpt-5.6") and suffixed variants
+# ("gpt-5.6-sol") are covered too.
+_TOOLS_REASONING_EFFORT_INCOMPATIBLE: tuple[str, ...] = ("gpt-5.6",)
+
+
 class WebSearchResult(TypedDict, total=False):
     """Result from web search built-in tool."""
 
@@ -1557,6 +1564,24 @@ class OpenAICompletion(BaseLLM):
         """
         return [item for item in response.output if item.type == "reasoning"]
 
+    @staticmethod
+    def _supports_reasoning_effort_with_tools(model: str) -> bool:
+        """Whether a model accepts `reasoning_effort` together with function tools.
+
+        On /v1/chat/completions, GPT-5.6 rejects the combination outright:
+
+            "Function tools with reasoning_effort are not supported for gpt-5.6
+            in /v1/chat/completions. To use function tools, use /v1/responses or
+            set reasoning_effort to 'none'."
+
+        The Responses API has no such restriction (it takes
+        `reasoning: {"effort": ...}`), so this only constrains the completions path.
+        """
+        model_lower = model.lower()
+        return not any(
+            family in model_lower for family in _TOOLS_REASONING_EFFORT_INCOMPATIBLE
+        )
+
     def _prepare_completion_params(
         self, messages: list[LLMMessage], tools: list[dict[str, BaseTool]] | None = None
     ) -> dict[str, Any]:
@@ -1607,6 +1632,25 @@ class OpenAICompletion(BaseLLM):
         if tools:
             params["tools"] = self._convert_tools_for_interference(tools)
             params["tool_choice"] = "auto"
+
+        # Some models (GPT-5.6) reject `reasoning_effort` on the completions
+        # endpoint as soon as function tools are present. Anything other than
+        # "none" is a hard 400, so drop it rather than fail the whole call.
+        # Checked after the tools block on purpose: `reasoning_effort` can also
+        # arrive through `additional_params`, which bypasses the typed field.
+        if (
+            params.get("tools")
+            and params.get("reasoning_effort") not in (None, "none")
+            and not self._supports_reasoning_effort_with_tools(self.model)
+        ):
+            dropped = params.pop("reasoning_effort")
+            logging.debug(
+                "Dropping reasoning_effort=%r for model %r: function tools and "
+                "reasoning_effort cannot be combined on /v1/chat/completions. "
+                'Use api="responses" to keep reasoning effort with tools.',
+                dropped,
+                self.model,
+            )
 
         crewai_specific_params = {
             "callbacks",
